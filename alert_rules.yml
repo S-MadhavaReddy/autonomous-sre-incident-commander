@@ -1,0 +1,69 @@
+# Monitor application HTTP 500 errors, PostgreSQL availability, API latency, and Windows CPU usage.
+groups:
+  - name: fastapi-alerts
+    interval: 5s
+    rules:
+
+      # Detect HTTP 500 errors across the application.
+      - alert: ApplicationHTTP500
+        expr: sum by (endpoint) (increase(http_requests_total{status="500", endpoint!="/metrics", endpoint!="/metrics/"}[5m])) > 0
+        for: 0s
+        labels:
+          severity: critical
+        annotations:
+          summary: "HTTP 500 error on {{ $labels.endpoint }}"
+          description: "Server-side errors detected on endpoint {{ $labels.endpoint }}."
+
+      # Detect PostgreSQL unavailability using the health metric.
+      - alert: PostgreSQLDown
+        expr: postgres_up == 0
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: "PostgreSQL is unavailable"
+          description: "The application cannot connect to PostgreSQL."
+
+      # Detect sustained high p95 request latency with enough observations.
+      - alert: APIHighLatency
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le, endpoint) (
+              rate(http_request_duration_seconds_bucket{endpoint!="/metrics", endpoint!="/metrics/"}[5m])
+            )
+          ) > 1
+          and on (endpoint)
+          sum by (endpoint) (
+            increase(http_request_duration_seconds_count{endpoint!="/metrics", endpoint!="/metrics/"}[5m])
+          ) >= 5
+        for: 15s
+        labels:
+          severity: warning
+        annotations:
+          summary: "High p95 API latency on {{ $labels.endpoint }}"
+          description: "The p95 request duration has exceeded one second for at least 15 seconds, with at least five observations in the five-minute window."
+
+      # Detect sustained high CPU utilization on the Windows host.
+      - alert: HighCPUUsage
+        expr: |
+          (
+            sum by (instance) (
+              clamp_max(
+                rate(windows_cpu_processor_utility_total{job="windows-exporter"}[1m])
+                /
+                rate(windows_cpu_processor_rtc_total{job="windows-exporter"}[1m]),
+                100
+              )
+            )
+            /
+            count by (instance) (
+              windows_cpu_processor_utility_total{job="windows-exporter"}
+            )
+          ) > 80
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High CPU utilization detected"
+          description: "Windows host CPU utilization has remained above 80% for 2 minutes."

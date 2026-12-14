@@ -1,0 +1,26 @@
+# General Alertmanager settings.
+global:
+  # Wait up to 5 minutes before considering an alert resolved.
+  resolve_timeout: 5m
+
+# Decide where incoming alerts should be sent.
+route:
+  # Send alerts to our FastAPI webhook receiver.
+  receiver: "sre-webhook"
+
+# Define the available receivers.
+receivers:
+  - name: "sre-webhook"
+
+    # Forward alert information to our SRE application.
+    webhook_configs:
+      - url: "http://host.docker.internal:8000/alerts"
+
+        # Authenticate the webhook using the runtime secret file created by Compose.
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /tmp/alertmanager-webhook-token
+
+        # Also notify our application when an alert is resolved.
+        send_resolved: true
