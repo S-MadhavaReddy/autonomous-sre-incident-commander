@@ -1,0 +1,39 @@
+
+# General Prometheus configuration.
+global:
+  # Collect application metrics every 5 seconds.
+  scrape_interval: 5s
+
+
+# Tell Prometheus where our alert rules are stored.
+rule_files:
+  - "alert_rules.yml"
+
+
+# Tell Prometheus where to send alerts.
+alerting:
+  alertmanagers:
+    - static_configs:
+        # Use the internal Compose service network for alert delivery.
+        - targets: ["alertmanager:9093"]
+
+
+# Define the applications Prometheus should monitor.
+scrape_configs:
+
+  # Configuration for our FastAPI application.
+  - job_name: "fastapi-app"
+
+    # FastAPI exposes its metrics at this endpoint.
+    metrics_path: /metrics/
+
+    # Address of our locally running application.
+    static_configs:
+      - targets: ["host.docker.internal:8000"]
+
+    # Monitor Windows host CPU and system metrics.
+  - job_name: "windows-exporter"
+
+    # Windows Exporter exposes metrics on its default endpoint.
+    static_configs:
+      - targets: ["host.docker.internal:9182"]

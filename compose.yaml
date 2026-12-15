@@ -1,0 +1,82 @@
+# Keep the existing Docker Compose project name.
+name: autonomous-sre-incident-commander
+
+services:
+  # PostgreSQL application database.
+  postgres:
+    image: postgres:16@sha256:3950ad7c3148ca2175ef1b6c36c9efbf78957ae8fbe8b3a5d7c35af50500382f
+    container_name: sre-postgres
+    restart: unless-stopped
+    env_file:
+      # Load database credentials without committing them.
+      - .env.postgres
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      # Reuse the existing PostgreSQL data volume.
+      - sre_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      # Verify that PostgreSQL accepts connections.
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  # Prometheus monitoring server.
+  prometheus:
+    image: prom/prometheus@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2
+    container_name: prometheus
+    restart: unless-stopped
+    command:
+      # Load the project Prometheus configuration.
+      - --config.file=/etc/prometheus/prometheus.yml
+      # Enable HTTP configuration reloads.
+      - --web.enable-lifecycle
+      # Store time-series data in the persistent volume.
+      - --storage.tsdb.path=/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      # Mount Prometheus configuration as read-only.
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # Mount alert rules directly from the project.
+      - ./alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
+      # Reuse the existing Prometheus data volume.
+      - prometheus_data:/prometheus
+
+  # Alertmanager alert delivery service.
+  alertmanager:
+    image: prom/alertmanager@sha256:39d8bb3966c694a124428a3a88fbcffd40bd069129ecd47c059f8a3f17c55f3b
+    container_name: alertmanager
+    restart: unless-stopped
+    environment:
+      # Load the webhook credential from the ignored .env file.
+      ALERTMANAGER_WEBHOOK_TOKEN: ${ALERTMANAGER_WEBHOOK_TOKEN:?Set ALERTMANAGER_WEBHOOK_TOKEN in .env}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        umask 077
+        printf '%s' "$$ALERTMANAGER_WEBHOOK_TOKEN" > /tmp/alertmanager-webhook-token
+        exec /bin/alertmanager --config.file=/etc/alertmanager/alertmanager.yml --storage.path=/alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"
+    volumes:
+      # Mount Alertmanager configuration as read-only.
+      - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      # Reuse the existing Alertmanager data volume.
+      - alertmanager_data:/alertmanager
+
+volumes:
+  # Preserve the existing Compose-managed PostgreSQL volume.
+  sre_postgres_data:
+
+  # Reference the existing Prometheus volume without recreating it.
+  prometheus_data:
+    external: true
+    name: 638579bd09ed61bfc4d4394b2d6667442d8788f4c49518a2e48aad8f2957ec89
+
+  # Reference the existing Alertmanager volume without recreating it.
+  alertmanager_data:
+    external: true
+    name: c36a789b4e77bf6e858c3fb9da78b673ec70dc731e8587083a9ed004877bcc90
