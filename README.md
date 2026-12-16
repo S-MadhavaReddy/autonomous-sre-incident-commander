@@ -59,12 +59,11 @@ The application also includes controlled demonstration endpoints and simulation 
 ## Technology stack
 
 - Python 3.11
-- FastAPI
+- FastAPI and Uvicorn
 - LangChain and LangGraph
 - Groq chat model integration through `ChatGroq`
 - Prometheus and Alertmanager
-- PostgreSQL 16
-- SQLite
+- PostgreSQL 16 and SQLite
 - Streamlit
 - Docker Compose
 - Windows Exporter
@@ -83,38 +82,62 @@ The application also includes controlled demonstration endpoints and simulation 
 | `prometheus.yml` | Prometheus scrape and alerting configuration. |
 | `alert_rules.yml` | Prometheus alert rules. |
 | `alertmanager.yml` | Alertmanager webhook receiver configuration. |
+| `requirements.txt` | Pinned Python dependencies for the application and tests. |
+| `.env.example` | Safe template showing the application environment variables to configure. |
+| `.gitignore` | Excludes local secrets, databases, logs, caches, and environment artifacts from Git. |
 | `test_investigation.py` | Investigation workflow tests. |
 | `test_rejection.py` | Remediation rejection tests. |
 | `test_remediation.py` | Remediation workflow tests. |
 | `test_self_correction.py` | Self-correction workflow tests. |
-| `.gitignore` | Excludes local secrets, databases, logs, caches, and environment artifacts from Git. |
 
-## Configuration
+## Local setup
 
-Local secrets and machine-specific settings are not included in this repository. Create the environment files in the project root on your own machine. Do not commit them.
+The instructions below use Windows PowerShell and Python 3.11.
 
-### Application environment file
+### 1. Clone the repository
 
-Create a local `.env` file with the values required by your environment:
+```powershell
+# Download the public project repository
+git clone https://github.com/S-MadhavaReddy/autonomous-sre-incident-commander.git
 
-```dotenv
-GROQ_API_KEY=your_groq_api_key
-SRE_API_TOKEN=your_private_api_token
-ALERTMANAGER_WEBHOOK_TOKEN=your_separate_webhook_token
-
-# Optional LangSmith tracing configuration
-LANGSMITH_TRACING=true
-LANGSMITH_API_KEY=your_langsmith_api_key
-LANGSMITH_PROJECT=autonomous-sre-incident-commander
-LANGSMITH_ENDPOINT=https://api.smith.langchain.com
-
-# Optional; defaults to openai/gpt-oss-120b
-GROQ_MODEL=openai/gpt-oss-120b
+# Enter the project directory
+cd autonomous-sre-incident-commander
 ```
 
-### PostgreSQL environment file
+### 2. Create a virtual environment and install dependencies
 
-Create a local `.env.postgres` file for the PostgreSQL container:
+```powershell
+# Create a project-specific Python environment
+py -3.11 -m venv .venv
+
+# Activate the environment
+.\.venv\Scripts\Activate.ps1
+
+# Install the dependencies pinned for this project
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+### 3. Configure application environment variables
+
+Copy the example file to `.env`:
+
+```powershell
+# Create a private local environment file from the published template
+Copy-Item .env.example .env
+```
+
+Edit `.env` and replace the placeholder values with your own credentials. The required settings are:
+
+- `GROQ_API_KEY` for the Groq model used by the investigation workflow.
+- `SRE_API_TOKEN` for FastAPI endpoint authentication.
+- `ALERTMANAGER_WEBHOOK_TOKEN` for Alertmanager webhook authentication.
+
+LangSmith tracing is optional. Set `LANGSMITH_TRACING=true` and provide your own `LANGSMITH_API_KEY` only when you want tracing enabled. Keep the API token and webhook token separate.
+
+### 4. Configure PostgreSQL credentials
+
+Create a local `.env.postgres` file in the project root. Add values for the PostgreSQL container:
 
 ```dotenv
 POSTGRES_USER=sre_app
@@ -122,13 +145,38 @@ POSTGRES_PASSWORD=choose_a_strong_local_password
 POSTGRES_DB=sre_application_db
 ```
 
-Use unique, strong values for all secrets. Keep the application API token and Alertmanager webhook token separate. Never add real credentials to this README, screenshots, issues, or commits.
+Use your own strong password. Do not commit `.env` or `.env.postgres` to GitHub. The `.gitignore` file excludes both.
 
-## Running locally
+### 5. Start the infrastructure services
 
-The repository does not include a dependency lockfile or `requirements.txt`. Install the Python packages required by the application and test modules in your local Python environment before starting the services. Python 3.11 was used in the validated development environment.
+Review `compose.yaml` before starting Docker Compose on a new machine. The current configuration references pre-existing external Prometheus and Alertmanager data volumes whose names are specific to the validated development environment. Those volumes may not exist on another machine; configure suitable local persistent volumes before starting the stack.
 
-The current local configuration uses the following service addresses:
+After configuring the volumes and both environment files, start the infrastructure services:
+
+```powershell
+# Start PostgreSQL, Prometheus, and Alertmanager
+docker compose up -d
+```
+
+The project also uses Windows Exporter for host metrics. Install and run Windows Exporter on the Windows host when testing CPU monitoring, and ensure it is available at the configured port.
+
+### 6. Start the application
+
+Start FastAPI in one terminal:
+
+```powershell
+# Start the FastAPI service
+uvicorn app:app --host 127.0.0.1 --port 8000
+```
+
+Start the Streamlit dashboard in a separate terminal:
+
+```powershell
+# Start the operator dashboard
+streamlit run dashboard.py
+```
+
+## Local service addresses
 
 | Component | Address |
 |---|---|
@@ -141,34 +189,19 @@ The current local configuration uses the following service addresses:
 | Streamlit dashboard | `http://localhost:8501` |
 | Windows Exporter | `http://localhost:9182` |
 
-Start the FastAPI application from the project directory:
-
-```bash
-# Start the FastAPI service
-uvicorn app:app --host 127.0.0.1 --port 8000
-```
-
-In a separate terminal, start the dashboard:
-
-```bash
-# Start the Streamlit dashboard
-streamlit run dashboard.py
-```
-
-The Compose file starts PostgreSQL, Prometheus, and Alertmanager. Review its volume declarations before using it on another computer. The validated configuration refers to pre-existing external Prometheus and Alertmanager Docker volumes; those volume names may not exist on a different machine. Configure suitable local persistent volumes for that environment before starting the stack.
-
 ## Tests
 
-The test suite is provided in the four test files listed in the repository structure. After installing the project and test dependencies, run:
+After installing the dependencies and configuring the environment required by the tests, run:
 
-```bash
+```powershell
 # Run the complete test suite
 python -m pytest -q
 ```
 
 ## Security and operational notes
 
-- Do not commit `.env`, `.env.postgres`, API keys, database passwords, or webhook tokens.
+- Never commit `.env`, `.env.postgres`, API keys, database passwords, or webhook tokens.
+- Publish `.env.example` only with placeholder values. Each developer must create their own private `.env` file.
 - Do not expose the API, Prometheus, Alertmanager, PostgreSQL, or Streamlit dashboard directly to the public internet without an appropriate security design.
 - Investigation agents are limited to evidence collection and analysis. They must not execute remediation.
 - Remediation is restricted to supported, allowlisted operations and requires human approval.
