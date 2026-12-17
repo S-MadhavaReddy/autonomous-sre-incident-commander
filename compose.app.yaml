@@ -1,0 +1,98 @@
+# Keep the application containers in their own Compose project.
+name: autonomous-sre-application
+
+services:
+  # Run the existing FastAPI application inside Docker.
+  api:
+    image: autonomous-sre-app:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sre-fastapi
+    restart: unless-stopped
+    command: ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
+    env_file:
+      # Load application settings, PostgreSQL credentials, and the dedicated proxy token.
+      - .env
+      - .env.postgres
+      - .env.docker-proxy
+    environment:
+      # Reach the existing PostgreSQL service on the shared Docker network.
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      # Reach existing monitoring services on the shared Docker network.
+      PROMETHEUS_URL: http://prometheus:9090/api/v1/query
+      PROMETHEUS_BASE_URL: http://prometheus:9090
+      ALERTMANAGER_URL: http://alertmanager:9093
+      # Use the internal authenticated proxy for the one approved Docker restart action.
+      DOCKER_RESTART_PROXY_URL: http://docker-restart-proxy:2375/restart-postgres
+      # Keep the verified SQLite databases and API log at stable container paths.
+      SRE_DATABASE_PATH: /app/incidents.db
+      SRE_CHECKPOINT_DB_PATH: /app/remediation_checkpoints.db
+      SRE_LOG_FILE: /app/app.log
+    volumes:
+      # Preserve incident history and LangGraph checkpoints in the isolated host copy.
+      - ./incidents.db:/app/incidents.db
+      - ./remediation_checkpoints.db:/app/remediation_checkpoints.db
+    ports:
+      # Keep FastAPI reachable only through this machine's loopback interface.
+      - "127.0.0.1:8000:8000"
+    networks:
+      - existing_sre_network
+
+  # Run the dashboard in a separate container using the same built image.
+  dashboard:
+    image: autonomous-sre-app:local
+    container_name: sre-dashboard
+    restart: unless-stopped
+    command: ["streamlit", "run", "dashboard.py", "--server.address", "0.0.0.0", "--server.port", "8501"]
+    env_file:
+      - .env
+    environment:
+      FASTAPI_URL: http://api:8000
+      PROMETHEUS_URL: http://prometheus:9090
+    ports:
+      # Keep the operator dashboard accessible only from this machine.
+      - "127.0.0.1:8501:8501"
+    depends_on:
+      - api
+    networks:
+      - existing_sre_network
+
+  # Expose only a single authenticated restart operation to the application network.
+  docker-restart-proxy:
+    image: autonomous-sre-app:local
+    container_name: sre-docker-restart-proxy
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command: ["python", "docker_restart_proxy.py"]
+    env_file:
+      - .env.docker-proxy
+    environment:
+      DOCKER_SOCKET_PATH: /var/run/docker.sock
+      DOCKER_RESTART_PROXY_HOST: 0.0.0.0
+      DOCKER_RESTART_PROXY_PORT: "2375"
+    volumes:
+      # Only this small proxy receives the Docker Engine socket; FastAPI does not.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    expose:
+      - "2375"
+    healthcheck:
+      # Verify the proxy is serving and can see the Docker Engine socket.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:2375/healthz', timeout=3).read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    networks:
+      - existing_sre_network
+
+# Reuse the existing infrastructure network; do not recreate its services or volumes.
+networks:
+  existing_sre_network:
+    external: true
+    name: autonomous-sre-incident-commander_default

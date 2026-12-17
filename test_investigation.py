@@ -266,3 +266,71 @@ Review the latency evidence."""
     assert "7.1875 seconds" in sre.build_metrics_evidence_summary(metrics)
     assert result["critic_review"]["decision"] == "revise"
     assert any("incompatible unit" in issue for issue in result["critic_review"]["issues"])
+
+# Keep PostgreSQL health-check latency out of the general API latency alert.
+def test_api_latency_alert_excludes_health_check_endpoints():
+    # Read the existing Prometheus rule file without requiring a live server.
+    alert_rules = Path(__file__).with_name("alert_rules.yml").read_text(encoding="utf-8")
+
+    # Ensure both the histogram and observation-count selectors apply the same exclusion.
+    assert alert_rules.count('endpoint!~"/health/?$"') == 2
+
+
+# Endpoint-level p95 evidence must never be presented as status-specific latency.
+def test_api_latency_metrics_mark_endpoint_only_scope_and_explain_it():
+    # Mock Prometheus so the test does not need a running server.
+    with patch.object(
+        sre.requests, "get", return_value=FakePrometheusResponse()
+    ):
+        result = sre.collect_metrics({
+            "alert": {
+                "labels": {
+                    "alertname": "APIHighLatency",
+                    "endpoint": "/health",
+                },
+                "startsAt": "2026-12-15T10:00:00Z",
+            }
+        })
+
+    # Assert the exact label scope used by the histogram query.
+    assert result["metrics"]["metric_label_scope"] == "endpoint_only"
+
+    # Ensure the deterministic evidence summary explains its limitation.
+    summary = sre.build_metrics_evidence_summary({
+        "status": "completed",
+        "evidence": {
+            "collection_status": "success",
+            "metric_unit": "seconds",
+            "metric_label_scope": "endpoint_only",
+            "metric_name": "http_request_duration_seconds_bucket",
+            "query": result["metrics"]["query"],
+            "interpretation": {"classification": "numeric_value", "values": [1.25]},
+            "result_series": [{"metric": {"endpoint": "/health"}}],
+        },
+    })
+    assert "endpoint-level p95" in summary
+    assert "cannot attribute" in summary
+    assert "HTTP status" in summary
+
+
+# Explicit log durations must be normalized to milliseconds without a factor-of-1000 error.
+def test_log_duration_normalization_uses_consistent_milliseconds():
+    findings = {
+        "status": "completed",
+        "matching_entries": 3,
+        "evidence": {
+            "collection_status": "success",
+            "classified_entries": [
+                {"classification": "INSIDE_METRIC_WINDOW", "log": "duration=0.0030s"},
+                {"classification": "INSIDE_METRIC_WINDOW", "log": "duration=3ms"},
+                {"classification": "INSIDE_METRIC_WINDOW", "log": "duration=3000us"},
+            ],
+        },
+    }
+
+    # All three representations describe three milliseconds.
+    assert sre.extract_log_durations_ms(findings) == [3.0, 3.0, 3.0]
+    summary = sre.build_log_evidence_summary(findings)
+    assert "3 ms" in summary
+    assert "3000 ms" not in summary
+

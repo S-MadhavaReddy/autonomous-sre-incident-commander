@@ -31,10 +31,9 @@ if not SRE_API_TOKEN:
     st.error("SRE_API_TOKEN is missing. Add it to the local .env file and restart the dashboard.")
     st.stop()
 
-# Define the URLs of the local services.
-FASTAPI_URL = "http://127.0.0.1:8000"
-
-PROMETHEUS_URL = "http://localhost:9090"
+# Read service URLs from the environment; defaults preserve local non-Docker runs.
+FASTAPI_URL = os.getenv("FASTAPI_URL", "http://127.0.0.1:8000").rstrip("/")
+PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "http://localhost:9090").rstrip("/")
 
 # Apply lightweight styling without adding external dependencies.
 st.markdown(
@@ -789,7 +788,34 @@ def incident_management():
                                     st.success("Manual recovery recorded and incident resolved.")
                                     st.rerun()
                                 except requests.RequestException as error:
-                                    st.error(f"Manual resolution failed: {error}")
+                                    # Capture the HTTP response returned by FastAPI when available.
+                                    error_response = getattr(error, "response", None)
+
+                                    if error_response is not None:
+                                        # Prefer FastAPI's structured detail message over requests' generic 409 text.
+                                        try:
+                                            error_payload = error_response.json()
+                                        except ValueError:
+                                            error_payload = {}
+
+                                        if isinstance(error_payload, dict):
+                                            error_detail = (
+                                                error_payload.get("detail")
+                                                or error_payload.get("message")
+                                                or error_response.text
+                                                or str(error)
+                                            )
+                                        else:
+                                            error_detail = error_response.text or str(error)
+
+                                        # Show the exact backend status and rejection reason in the dashboard.
+                                        st.error(
+                                            f"Manual resolution failed (HTTP {error_response.status_code}): "
+                                            f"{error_detail}"
+                                        )
+                                    else:
+                                        # Show connection and timeout failures when no HTTP response exists.
+                                        st.error(f"Manual resolution failed: {error}")
                     elif remediation_status == "Execution Uncertain":
                         st.error("Docker restart timed out and its outcome is uncertain. Do not retry automatically; verify the sre-postgres container state before taking further action.")
                     elif remediation_status == "Rejected":

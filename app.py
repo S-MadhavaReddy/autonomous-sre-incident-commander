@@ -41,8 +41,7 @@ from remediation_graph import (
     is_test_error_alert_status_eligible,
 )
 
-# Run the fixed Docker restart command for approved remediation.
-import subprocess
+# PostgreSQL container restart is dispatched through a restricted internal proxy.
 
 
 # Manage application startup and shutdown through FastAPI's lifespan API.
@@ -83,8 +82,11 @@ app = FastAPI(
     lifespan=application_lifespan,
 )
 
-# Read the Alertmanager base URL from configuration, with the local demo default.
-ALERTMANAGER_URL = os.getenv("ALERTMANAGER_URL", "http://127.0.0.1:9093").replace("localhost", "127.0.0.1").rstrip("/")
+# Read monitoring and restricted Docker-proxy endpoints from the runtime environment.
+ALERTMANAGER_URL = os.getenv("ALERTMANAGER_URL", "http://127.0.0.1:9093").rstrip("/")
+PROMETHEUS_BASE_URL = os.getenv("PROMETHEUS_BASE_URL", "http://127.0.0.1:9090").rstrip("/")
+DOCKER_RESTART_PROXY_URL = os.getenv("DOCKER_RESTART_PROXY_URL", "").rstrip("/")
+DOCKER_RESTART_PROXY_TOKEN = os.getenv("DOCKER_RESTART_PROXY_TOKEN", "").strip()
 
 
 # Import the PostgreSQL driver.
@@ -99,12 +101,12 @@ def get_postgres_connection():
             "POSTGRES_PASSWORD is missing. Set it in the local .env.postgres file."
         )
 
-    # Keep the existing database connection settings while removing the hard-coded secret.
+    # Use Docker service DNS inside containers and preserve local defaults outside Docker.
     return psycopg.connect(
-        host="127.0.0.1",
-        port=5433,
-        dbname="sre_application_db",
-        user="sre_app",
+        host=os.getenv("POSTGRES_HOST", "127.0.0.1"),
+        port=int(os.getenv("POSTGRES_PORT", "5433")),
+        dbname=os.getenv("SRE_POSTGRES_DB", "sre_application_db"),
+        user=os.getenv("SRE_POSTGRES_USER", "sre_app"),
         password=postgres_password,
         connect_timeout=3
     )
@@ -594,7 +596,7 @@ def set_simulated_api_latency_active(active: bool):
 
 
 # Keep the CPU demonstration bounded and independently stoppable.
-CPU_LOAD_MAX_DURATION_SECONDS = 240
+CPU_LOAD_MAX_DURATION_SECONDS = 600
 CPU_LOAD_DUTY_CYCLE = 0.90
 CPU_LOAD_STOP_EVENT = threading.Event()
 CPU_LOAD_LOCK = threading.RLock()
@@ -1384,7 +1386,7 @@ def fetch_active_alertmanager_alerts():
     # Prometheus is a safe read-only fallback when Alertmanager's API is unavailable.
     try:
         response = requests.get(
-            "http://127.0.0.1:9090/api/v1/alerts",
+            f"{PROMETHEUS_BASE_URL}/api/v1/alerts",
             timeout=1.5,
         )
         response.raise_for_status()
@@ -1526,15 +1528,31 @@ def find_related_postgres_recovery_source(candidate, incidents):
 
 # Reconcile stored alert and incident states with the active Alertmanager episodes.
 def reconcile_incident_lifecycle_states():
+    # Measure the authoritative alert lookup separately from SQLite reconciliation.
+    lifecycle_started = time.perf_counter()
+    alert_fetch_started = time.perf_counter()
     active_alerts = fetch_active_alertmanager_alerts()
+    alert_fetch_seconds = time.perf_counter() - alert_fetch_started
     if active_alerts is None:
+        logger.warning(
+            "incident_timing stage=lifecycle_reconcile alertmanager_fetch=%.4fs "
+            "sqlite_reconcile=not_run total=%.4fs result=unavailable",
+            alert_fetch_seconds,
+            time.perf_counter() - lifecycle_started,
+        )
         return False
 
     current_time = get_current_timestamp()
     changed_count = 0
+    db_reconcile_started = time.perf_counter()
+    sqlite_lock_wait_seconds = 0.0
+    incidents_scanned = 0
 
     with get_db_connection() as connection:
+        # Measure time waiting to acquire SQLite's immediate write transaction.
+        lock_started = time.perf_counter()
         connection.execute("BEGIN IMMEDIATE")
+        sqlite_lock_wait_seconds = time.perf_counter() - lock_started
         rows = connection.execute("""
             SELECT incident_id, fingerprint, alert_name, endpoint, started_at,
                    resolved_at, alert_payload, alert_status, alert_cleared_at,
@@ -1543,6 +1561,7 @@ def reconcile_incident_lifecycle_states():
             FROM incidents
             ORDER BY incident_id
         """).fetchall()
+        incidents_scanned = len(rows)
 
         # Evaluate each stored alert episode against Alertmanager's active list.
         for row in rows:
@@ -1691,6 +1710,20 @@ def reconcile_incident_lifecycle_states():
                     )
                     changed_count += 1
 
+    sqlite_reconcile_seconds = time.perf_counter() - db_reconcile_started
+    lifecycle_total_seconds = time.perf_counter() - lifecycle_started
+    logger.info(
+        "incident_timing stage=lifecycle_reconcile alertmanager_fetch=%.4fs "
+        "sqlite_reconcile=%.4fs sqlite_lock_wait=%.4fs total=%.4fs "
+        "incidents_scanned=%s active_alerts=%s changed=%s",
+        alert_fetch_seconds,
+        sqlite_reconcile_seconds,
+        sqlite_lock_wait_seconds,
+        lifecycle_total_seconds,
+        incidents_scanned,
+        len(active_alerts),
+        changed_count,
+    )
     if changed_count:
         logger.info("Lifecycle reconciliation updated %s incident state(s)", changed_count)
     return True
@@ -2395,7 +2428,8 @@ def resolve_manual_incident_endpoint(incident_id: int, payload: dict = Body(...)
         connection.execute("BEGIN IMMEDIATE")
         incident = connection.execute("""
             SELECT fingerprint, alert_payload, investigation_status, incident_status,
-                   alert_status, remediation_status, verification_status, remediation_action
+                   alert_status, remediation_status, verification_status,
+                   remediation_resume_status, remediation_action
             FROM incidents WHERE incident_id = ?
         """, (incident_id,)).fetchone()
         if not incident:
@@ -2410,12 +2444,58 @@ def resolve_manual_incident_endpoint(incident_id: int, payload: dict = Body(...)
             saved_alert = json.loads(incident["alert_payload"] or "{}")
         except (json.JSONDecodeError, TypeError):
             raise HTTPException(409, "Stored incident evidence is invalid; manual resolution is blocked")
-        review = proposal.get("critic_review") if isinstance(proposal, dict) else None
-        if (not isinstance(saved_alert, dict) or not isinstance(proposal, dict)
-                or proposal.get("action") != "manual_diagnostic_review"
-                or proposal.get("execution_supported") is not False or proposal.get("requires_approval") is not True
-                or not isinstance(review, dict) or review.get("decision") != "accept_with_limitations"):
-            raise HTTPException(409, "This incident does not have an approved manual-only proposal")
+        # Require the exact non-executable manual-only proposal shape.
+        if (
+            not isinstance(saved_alert, dict)
+            or not isinstance(proposal, dict)
+            or proposal.get("action") != "manual_diagnostic_review"
+            or proposal.get("execution_supported") is not False
+            or proposal.get("requires_approval") is not True
+        ):
+            raise HTTPException(409, "This incident does not have a valid manual-only proposal")
+
+        # New proposals must include an accepted Remediation Safety Critic review.
+        # Older persisted manual proposals may lack this field; in that case,
+        # require both the recorded human approval and completed manual-guidance
+        # workflow events before allowing operator-confirmed resolution.
+        review = proposal.get("critic_review")
+        if isinstance(review, dict):
+            if review.get("decision") not in {"accept", "accept_with_limitations"}:
+                raise HTTPException(409, "The Remediation Safety Critic did not accept this manual-only proposal")
+        elif review is None:
+            # Support legacy manual proposals whose persisted proposal omitted
+            # Critic metadata, but require the real approval and terminal workflow
+            # events in their correct chronological order.
+            approval_event = connection.execute("""
+                SELECT timestamp
+                FROM incident_events
+                WHERE incident_id = ?
+                  AND event_type = 'Approval Granted'
+                  AND actor = 'Human'
+                ORDER BY timestamp DESC
+                LIMIT 1
+            """, (incident_id,)).fetchone()
+            workflow_resumed_event = connection.execute("""
+                SELECT timestamp
+                FROM incident_events
+                WHERE incident_id = ?
+                  AND event_type = 'Workflow Resumed'
+                  AND actor = 'System'
+                ORDER BY timestamp DESC
+                LIMIT 1
+            """, (incident_id,)).fetchone()
+            if (
+                incident["remediation_resume_status"] != "Completed"
+                or approval_event is None
+                or workflow_resumed_event is None
+                or workflow_resumed_event["timestamp"] < approval_event["timestamp"]
+            ):
+                raise HTTPException(
+                    409,
+                    "Manual proposal is missing Critic metadata and the audit history does not prove a completed human-approved manual workflow",
+                )
+        else:
+            raise HTTPException(409, "The stored Remediation Safety Critic review is invalid")
         if is_alert_episode_active(incident["fingerprint"], saved_alert, active_alerts):
             raise HTTPException(409, "The original alert episode is still active in Alertmanager")
 
@@ -2467,15 +2547,22 @@ def report_has_revision_decision(report):
 
 def reconcile_unaccepted_investigations():
     """Make old Critic-rejected reports retryable instead of showing Completed."""
+    # Measure SQLite lock acquisition and the quality-guard scan independently.
+    quality_started = time.perf_counter()
     changed = 0
+    sqlite_lock_wait_seconds = 0.0
+    rows_scanned = 0
     with get_db_connection() as connection:
+        lock_started = time.perf_counter()
         connection.execute("BEGIN IMMEDIATE")
+        sqlite_lock_wait_seconds = time.perf_counter() - lock_started
         rows = connection.execute("""
             SELECT incident_id, report, investigation_status, incident_status
             FROM incidents
             WHERE investigation_status = 'Completed'
               AND incident_status = 'Open'
         """).fetchall()
+        rows_scanned = len(rows)
 
         for row in rows:
             # A completed investigation must carry a completed Critic accept.
@@ -2509,6 +2596,16 @@ def reconcile_unaccepted_investigations():
                 "Investigation Quality Guard",
             )
             changed += 1
+
+    # Log the quality-guard cost without changing its reconciliation behaviour.
+    logger.info(
+        "incident_timing stage=investigation_quality_reconcile total=%.4fs "
+        "sqlite_lock_wait=%.4fs rows_scanned=%s changed=%s",
+        time.perf_counter() - quality_started,
+        sqlite_lock_wait_seconds,
+        rows_scanned,
+        changed,
+    )
     return changed
 
 
@@ -3341,48 +3438,9 @@ def restart_postgres_remediation(payload: dict = Body(...)):
             metadata={"action": action, "container": "sre-postgres"},
         )
 
-    # Execute one fixed Docker command; never execute model-generated shell text.
-    try:
-        restart_result = subprocess.run(
-            ["docker", "restart", "sre-postgres"],
-            capture_output=True,
-            text=True,
-            timeout=45,
-            check=True,
-        )
-    except subprocess.TimeoutExpired as error:
-        uncertain_result = {
-            "action": action,
-            "execution_status": "Uncertain",
-            "container": "sre-postgres",
-            "error": "Docker restart timed out; the container may have restarted.",
-        }
-        with get_db_connection() as connection:
-            connection.execute("""
-                UPDATE incidents
-                SET remediation_status = 'Execution Uncertain',
-                    remediation_result = ?,
-                    remediation_resume_error = ?,
-                    updated_at = ?
-                WHERE incident_id = ?
-                  AND remediation_status = 'Executing'
-            """, (
-                json.dumps(uncertain_result),
-                uncertain_result["error"],
-                get_current_timestamp(),
-                incident_id,
-            ))
-        record_incident_event_safely(
-            incident_id,
-            "Remediation Execution Uncertain",
-            uncertain_result["error"],
-            "Remediation System",
-            metadata=uncertain_result,
-        )
-        raise HTTPException(504, uncertain_result["error"]) from error
-    except (subprocess.CalledProcessError, FileNotFoundError, PermissionError, OSError) as error:
-        error_detail = getattr(error, "stderr", None) or str(error)
-        error_detail = str(error_detail).strip()[:1000]
+    # Require a dedicated credential and call only the fixed restart-proxy endpoint.
+    if not DOCKER_RESTART_PROXY_URL or not DOCKER_RESTART_PROXY_TOKEN:
+        error_detail = "Restricted Docker restart proxy is not configured."
         with get_db_connection() as connection:
             connection.execute("""
                 UPDATE incidents
@@ -3395,16 +3453,95 @@ def restart_postgres_remediation(payload: dict = Body(...)):
         record_incident_event_safely(
             incident_id,
             "Remediation Failed",
-            f"PostgreSQL container restart failed: {error_detail}",
+            error_detail,
             "Remediation System",
         )
-        raise HTTPException(500, "PostgreSQL container restart failed; the approved action remains retryable") from error
+        raise HTTPException(503, error_detail)
+
+    try:
+        # The proxy accepts only this action and the fixed sre-postgres target.
+        proxy_response = requests.post(
+            DOCKER_RESTART_PROXY_URL,
+            json={
+                "incident_id": incident_id,
+                "approved_action": action,
+            },
+            headers={"Authorization": f"Bearer {DOCKER_RESTART_PROXY_TOKEN}"},
+            timeout=(5, 50),
+        )
+        proxy_response.raise_for_status()
+        proxy_payload = proxy_response.json()
+        if (
+            proxy_payload.get("execution_status") != "Executed"
+            or proxy_payload.get("container") != "sre-postgres"
+        ):
+            raise RuntimeError("The restricted proxy did not confirm the expected PostgreSQL restart.")
+
+    except (requests.RequestException, ValueError, RuntimeError) as error:
+        response_status = getattr(getattr(error, "response", None), "status_code", None)
+        error_detail = str(error).strip()[:1000] or "The restricted proxy returned an invalid response."
+        # Network failures, timeouts, malformed success replies and proxy/server errors
+        # may occur after Docker accepted the request; never issue a blind second restart.
+        execution_uncertain = (
+            response_status is None
+            or response_status >= 500
+            or isinstance(error, (requests.Timeout, ValueError, RuntimeError))
+        )
+        if execution_uncertain:
+            uncertain_result = {
+                "action": action,
+                "execution_status": "Uncertain",
+                "container": "sre-postgres",
+                "error": error_detail,
+            }
+            next_status = "Execution Uncertain"
+            saved_result = json.dumps(uncertain_result)
+            event_type = "Remediation Execution Uncertain"
+            response_code = 504
+        else:
+            next_status = "Approved"
+            saved_result = None
+            event_type = "Remediation Failed"
+            response_code = 502
+
+        with get_db_connection() as connection:
+            connection.execute("""
+                UPDATE incidents
+                SET remediation_status = ?,
+                    remediation_result = ?,
+                    remediation_resume_error = ?,
+                    updated_at = ?
+                WHERE incident_id = ?
+                  AND remediation_status = 'Executing'
+            """, (
+                next_status,
+                saved_result,
+                error_detail,
+                get_current_timestamp(),
+                incident_id,
+            ))
+        record_incident_event_safely(
+            incident_id,
+            event_type,
+            error_detail,
+            "Remediation System",
+            metadata={"action": action, "container": "sre-postgres", "execution_status": next_status},
+        )
+        raise HTTPException(
+            response_code,
+            (
+                "PostgreSQL restart outcome is uncertain; it will not be repeated automatically. "
+                "Check container and database health before retrying."
+                if execution_uncertain
+                else "PostgreSQL restart was not confirmed; the approved action remains retryable."
+            ),
+        ) from error
 
     result = {
         "action": action,
         "execution_status": "Executed",
         "container": "sre-postgres",
-        "docker_output": restart_result.stdout.strip(),
+        "docker_output": str(proxy_payload.get("docker_output") or "Docker Engine confirmed the restart."),
     }
 
     # Persist the actual command result before the graph starts verification.
@@ -4156,21 +4293,33 @@ def get_incident_events(incident_id: int):
 # Expose the complete incident history to the dashboard.
 @app.get("/incidents")
 def get_incidents():
+    # Capture each stage so occasional slow responses can be attributed precisely.
+    endpoint_started = time.perf_counter()
 
     # Synchronize alert lifecycle and investigation-quality state before display.
+    lifecycle_started = time.perf_counter()
     reconcile_incident_lifecycle_states()
-    reconcile_unaccepted_investigations()
+    lifecycle_seconds = time.perf_counter() - lifecycle_started
 
+    quality_started = time.perf_counter()
+    reconcile_unaccepted_investigations()
+    quality_seconds = time.perf_counter() - quality_started
+
+    # Measure the database fetch separately from conversion and response building.
+    db_read_started = time.perf_counter()
     with get_db_connection() as connection:
 
         # Retrieve incidents with newest records first.
+        query_started = time.perf_counter()
         rows = connection.execute("""
             SELECT *
             FROM incidents
             ORDER BY incident_id DESC
         """).fetchall()
+        db_query_seconds = time.perf_counter() - query_started
 
         # Store converted incident records.
+        conversion_started = time.perf_counter()
         incidents = []
 
         for row in rows:
@@ -4214,7 +4363,33 @@ def get_incidents():
             # Add the incident to the response.
             incidents.append(incident)
 
-        # Return the complete incident history.
-        return {
-            "total": len(incidents),
-            "incidents": incidents}
+        conversion_seconds = time.perf_counter() - conversion_started
+
+    db_read_seconds = time.perf_counter() - db_read_started
+
+    # Build the API response and record the endpoint's measured stage timings.
+    response_build_started = time.perf_counter()
+    response_payload = {
+        "total": len(incidents),
+        "incidents": incidents,
+    }
+    response_build_seconds = time.perf_counter() - response_build_started
+    endpoint_seconds = time.perf_counter() - endpoint_started
+
+    logger.info(
+        "incident_timing stage=get_incidents lifecycle=%.4fs "
+        "investigation_quality=%.4fs db_query=%.4fs conversion=%.4fs "
+        "db_read_total=%.4fs response_build=%.4fs endpoint_before_send=%.4fs "
+        "incidents=%s",
+        lifecycle_seconds,
+        quality_seconds,
+        db_query_seconds,
+        conversion_seconds,
+        db_read_seconds,
+        response_build_seconds,
+        endpoint_seconds,
+        len(incidents),
+    )
+
+    # Return the complete incident history without altering its response schema.
+    return response_payload

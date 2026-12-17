@@ -12,9 +12,9 @@ route:
 receivers:
   - name: "sre-webhook"
 
-    # Forward alert information to our SRE application.
+    # Forward alerts to FastAPI over the shared Docker Compose network.
     webhook_configs:
-      - url: "http://host.docker.internal:8000/alerts"
+      - url: "http://api:8000/alerts"
 
         # Authenticate the webhook using the runtime secret file created by Compose.
         http_config:

@@ -30,12 +30,12 @@ groups:
           histogram_quantile(
             0.95,
             sum by (le, endpoint) (
-              rate(http_request_duration_seconds_bucket{endpoint!="/metrics", endpoint!="/metrics/"}[5m])
+              rate(http_request_duration_seconds_bucket{endpoint!="/metrics", endpoint!="/metrics/", endpoint!~"/health/?$"}[5m])
             )
           ) > 1
           and on (endpoint)
           sum by (endpoint) (
-            increase(http_request_duration_seconds_count{endpoint!="/metrics", endpoint!="/metrics/"}[5m])
+            increase(http_request_duration_seconds_count{endpoint!="/metrics", endpoint!="/metrics/", endpoint!~"/health/?$"}[5m])
           ) >= 5
         for: 15s
         labels:

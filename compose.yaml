@@ -67,16 +67,11 @@ services:
       # Reuse the existing Alertmanager data volume.
       - alertmanager_data:/alertmanager
 
+
 volumes:
-  # Preserve the existing Compose-managed PostgreSQL volume.
+  # Compose creates a persistent project-scoped volume for PostgreSQL.
   sre_postgres_data:
 
-  # Reference the existing Prometheus volume without recreating it.
+  # Compose creates persistent project-scoped monitoring data volumes.
   prometheus_data:
-    external: true
-    name: 638579bd09ed61bfc4d4394b2d6667442d8788f4c49518a2e48aad8f2957ec89
-
-  # Reference the existing Alertmanager volume without recreating it.
   alertmanager_data:
-    external: true
-    name: c36a789b4e77bf6e858c3fb9da78b673ec70dc731e8587083a9ed004877bcc90

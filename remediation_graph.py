@@ -39,12 +39,12 @@ FASTAPI_HEADERS = (
     {"Authorization": f"Bearer {SRE_API_TOKEN}"} if SRE_API_TOKEN else {}
 )
 
-# Define the local FastAPI and Prometheus service URLs.
-FASTAPI_URL = "http://localhost:8000"
+# Read internal service URLs from the environment; preserve local defaults.
+FASTAPI_URL = os.getenv("FASTAPI_URL", "http://localhost:8000").rstrip("/")
 PROMETHEUS_URL = os.getenv(
     "PROMETHEUS_URL",
     "http://localhost:9090/api/v1/query"
-)
+).rstrip("/")
 
 # Use project-local workflow databases unless an environment path is supplied.
 DATABASE_PATH = Path(

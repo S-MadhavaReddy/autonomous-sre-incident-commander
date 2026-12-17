@@ -472,22 +472,26 @@ class RemediationProposalTests(unittest.TestCase):
                             "execution_supported": True, "requires_approval": True}),
             )).lastrowid
 
-        # Clear the alert after preflight checks, immediately before execution is claimed.
+        # Clear the alert during the live health check, before execution is claimed.
         def clear_alert():
             with api.get_db_connection() as db:
-                db.execute("UPDATE incidents SET alert_status='Cleared' WHERE incident_id=?", (incident_id,))
+                db.execute(
+                    "UPDATE incidents SET alert_status='Cleared' WHERE incident_id=?",
+                    (incident_id,),
+                )
             return False
 
         try:
             with patch.object(api, "check_postgres_availability", side_effect=clear_alert), \
-                 patch.object(api.subprocess, "run") as docker_restart:
+                 patch.object(api.requests, "post") as proxy_request:
                 with self.assertRaises(HTTPException) as raised:
                     api.restart_postgres_remediation({
                         "incident_id": incident_id,
                         "approved_action": "restart_postgres_container",
                     })
+
             self.assertEqual(raised.exception.status_code, 409)
-            docker_restart.assert_not_called()
+            proxy_request.assert_not_called()
             with api.get_db_connection() as db:
                 row = db.execute(
                     "SELECT alert_status, remediation_status FROM incidents WHERE incident_id=?",
@@ -499,9 +503,6 @@ class RemediationProposalTests(unittest.TestCase):
             with api.get_db_connection() as db:
                 db.execute("DELETE FROM incidents WHERE incident_id=?", (incident_id,))
 
-
-
-    # An interrupted PostgreSQL restart is reconciled from health without rerunning Docker.
     def test_postgres_interrupted_restart_reconciles_without_restarting(self):
         import json, uuid
         from datetime import datetime, timedelta, timezone
@@ -509,7 +510,7 @@ class RemediationProposalTests(unittest.TestCase):
         from unittest.mock import patch
         import app as api
 
-        # Model a process that stopped more than one Docker timeout ago.
+        # Model a process that stopped more than one proxy timeout ago.
         stale_updated_at = (datetime.now(timezone.utc) - timedelta(seconds=61)).isoformat()
         with api.get_db_connection() as db:
             incident_id = db.execute("""
@@ -527,31 +528,31 @@ class RemediationProposalTests(unittest.TestCase):
             )).lastrowid
 
         try:
-            with patch.object(api, "check_postgres_availability", return_value=False), \
-                 patch.object(api.subprocess, "run") as docker_restart:
+            with patch.object(api, "check_postgres_availability", side_effect=[False, True]) as health_check, \
+                 patch.object(api.requests, "post") as proxy_request:
                 with self.assertRaises(HTTPException) as raised:
                     api.restart_postgres_remediation({
                         "incident_id": incident_id,
                         "approved_action": "restart_postgres_container",
                     })
-            self.assertEqual(raised.exception.status_code, 409)
-            docker_restart.assert_not_called()
-            with api.get_db_connection() as db:
-                status = db.execute(
-                    "SELECT remediation_status FROM incidents WHERE incident_id=?",
-                    (incident_id,),
-                ).fetchone()["remediation_status"]
-            self.assertEqual(status, "Execution Uncertain")
+                self.assertEqual(raised.exception.status_code, 409)
+                with api.get_db_connection() as db:
+                    status = db.execute(
+                        "SELECT remediation_status FROM incidents WHERE incident_id=?",
+                        (incident_id,),
+                    ).fetchone()["remediation_status"]
+                self.assertEqual(status, "Execution Uncertain")
 
-            with patch.object(api, "check_postgres_availability", return_value=True), \
-                 patch.object(api.subprocess, "run") as docker_restart:
+                # Once PostgreSQL is healthy, reconcile the prior attempt without rerunning it.
                 result = api.restart_postgres_remediation({
                     "incident_id": incident_id,
                     "approved_action": "restart_postgres_container",
                 })
+
             self.assertTrue(result["reconciled"])
             self.assertEqual(result["execution_status"], "Executed")
-            docker_restart.assert_not_called()
+            self.assertEqual(health_check.call_count, 2)
+            proxy_request.assert_not_called()
             with api.get_db_connection() as db:
                 status = db.execute(
                     "SELECT remediation_status FROM incidents WHERE incident_id=?",
@@ -564,13 +565,11 @@ class RemediationProposalTests(unittest.TestCase):
                 db.execute("DELETE FROM incident_events WHERE incident_id=?", (incident_id,))
                 db.execute("DELETE FROM incidents WHERE incident_id=?", (incident_id,))
 
-
-    # A duplicate request must not treat a live Docker restart as an interrupted one.
     def test_postgres_duplicate_request_does_not_reconcile_active_restart(self):
-        import json, threading, uuid, subprocess
+        import json, threading, uuid
         from concurrent.futures import ThreadPoolExecutor
         from fastapi import HTTPException
-        from unittest.mock import patch
+        from unittest.mock import Mock, patch
         import app as api
 
         # Insert an approved incident into the isolated test database.
@@ -589,32 +588,42 @@ class RemediationProposalTests(unittest.TestCase):
                             "execution_supported": True, "requires_approval": True}),
             )).lastrowid
 
-        # Pause Docker so the duplicate request arrives while execution is active.
-        docker_started, finish_docker = threading.Event(), threading.Event()
+        # Pause the proxy response so a duplicate request arrives during execution.
+        proxy_started, finish_proxy = threading.Event(), threading.Event()
         payload = {"incident_id": incident_id, "approved_action": "restart_postgres_container"}
 
-        def fake_docker_restart(command, **kwargs):
-            docker_started.set()
-            if not finish_docker.wait(timeout=5):
-                raise TimeoutError("Mocked Docker command was not released")
-            return subprocess.CompletedProcess(command, 0, stdout="sre-postgres", stderr="")
+        def fake_proxy_request(*args, **kwargs):
+            proxy_started.set()
+            if not finish_proxy.wait(timeout=5):
+                raise api.requests.Timeout("Mocked proxy request was not released")
+            response = Mock()
+            response.raise_for_status.return_value = None
+            response.json.return_value = {
+                "execution_status": "Executed",
+                "container": "sre-postgres",
+                "docker_output": "Mocked Docker Engine confirmation",
+            }
+            return response
 
         try:
-            with patch.object(api, "check_postgres_availability", return_value=False) as health_check, \
-                 patch.object(api.subprocess, "run", side_effect=fake_docker_restart) as docker_restart:
+            with patch.object(api, "DOCKER_RESTART_PROXY_URL", "http://proxy.test:2375/restart-postgres"), \
+                 patch.object(api, "DOCKER_RESTART_PROXY_TOKEN", "pytest-proxy-token"), \
+                 patch.object(api, "check_postgres_availability", return_value=False) as health_check, \
+                 patch.object(api.requests, "post", side_effect=fake_proxy_request) as proxy_request:
                 with ThreadPoolExecutor(max_workers=1) as executor:
                     first_request = executor.submit(api.restart_postgres_remediation, payload)
                     try:
-                        self.assertTrue(docker_started.wait(timeout=5))
+                        self.assertTrue(proxy_started.wait(timeout=5))
                         with self.assertRaises(HTTPException) as raised:
                             api.restart_postgres_remediation(payload)
                         self.assertEqual(raised.exception.status_code, 409)
                         self.assertIn("already in progress", raised.exception.detail.lower())
                     finally:
-                        finish_docker.set()
+                        finish_proxy.set()
                     self.assertEqual(first_request.result(timeout=10)["execution_status"], "Executed")
+
                 health_check.assert_called_once()
-                docker_restart.assert_called_once()
+                proxy_request.assert_called_once()
 
             # Confirm one execution claim and a final Executed state.
             with api.get_db_connection() as db:
@@ -629,15 +638,13 @@ class RemediationProposalTests(unittest.TestCase):
             self.assertEqual((status, starts), ("Executed", 1))
         finally:
             # Remove child events before the synthetic incident.
-            finish_docker.set()
+            finish_proxy.set()
             with api.get_db_connection() as db:
                 db.execute("DELETE FROM incident_events WHERE incident_id=?", (incident_id,))
                 db.execute("DELETE FROM incidents WHERE incident_id=?", (incident_id,))
 
-
-    # A real Docker timeout must become uncertain and never trigger a blind retry.
     def test_postgres_timeout_stays_uncertain_until_health_reconciliation(self):
-        import json, uuid, subprocess
+        import json, uuid
         from fastapi import HTTPException
         from unittest.mock import patch
         import app as api
@@ -659,11 +666,13 @@ class RemediationProposalTests(unittest.TestCase):
             )).lastrowid
 
         payload = {"incident_id": incident_id, "approved_action": "restart_postgres_container"}
-        timeout = subprocess.TimeoutExpired(["docker", "restart", "sre-postgres"], 45)
+        proxy_timeout = api.requests.Timeout("Restricted proxy timed out")
         try:
-            with patch.object(api, "check_postgres_availability", side_effect=[False, False, True]) as health, \
-                 patch.object(api.subprocess, "run", side_effect=timeout) as docker_restart:
-                # The actual command timeout must be persisted as an uncertain outcome.
+            with patch.object(api, "DOCKER_RESTART_PROXY_URL", "http://proxy.test:2375/restart-postgres"), \
+                 patch.object(api, "DOCKER_RESTART_PROXY_TOKEN", "pytest-proxy-token"), \
+                 patch.object(api, "check_postgres_availability", side_effect=[False, False, True]) as health, \
+                 patch.object(api.requests, "post", side_effect=proxy_timeout) as proxy_request:
+                # A timeout must be persisted as an uncertain outcome.
                 with self.assertRaises(HTTPException) as raised:
                     api.restart_postgres_remediation(payload)
                 self.assertEqual(raised.exception.status_code, 504)
@@ -674,7 +683,7 @@ class RemediationProposalTests(unittest.TestCase):
                     ).fetchone()["remediation_status"]
                 self.assertEqual(status, "Execution Uncertain")
 
-                # While PostgreSQL is still down, recovery must not rerun Docker.
+                # While PostgreSQL is still down, recovery must not rerun the proxy action.
                 with self.assertRaises(HTTPException) as raised:
                     api.restart_postgres_remediation(payload)
                 self.assertEqual(raised.exception.status_code, 409)
@@ -685,17 +694,15 @@ class RemediationProposalTests(unittest.TestCase):
             self.assertTrue(result["reconciled"])
             self.assertEqual(result["execution_status"], "Executed")
             self.assertEqual(health.call_count, 3)
-            docker_restart.assert_called_once()
+            proxy_request.assert_called_once()
         finally:
             # Delete timeline events before the synthetic incident to satisfy the foreign key.
             with api.get_db_connection() as db:
                 db.execute("DELETE FROM incident_events WHERE incident_id=?", (incident_id,))
                 db.execute("DELETE FROM incidents WHERE incident_id=?", (incident_id,))
 
-
-    # A definite Docker command failure must remain retryable, not falsely executed.
-    def test_postgres_docker_command_failure_returns_to_approved(self):
-        import json, uuid, subprocess
+    def test_postgres_proxy_rejection_returns_to_approved(self):
+        import json, uuid
         from fastapi import HTTPException
         from unittest.mock import patch
         import app as api
@@ -716,22 +723,26 @@ class RemediationProposalTests(unittest.TestCase):
                             "execution_supported": True, "requires_approval": True}),
             )).lastrowid
 
-        command = ["docker", "restart", "sre-postgres"]
-        payload = {"incident_id": incident_id, "approved_action": "restart_postgres_container"}
-        docker_error = subprocess.CalledProcessError(
-            1, command, stderr="Docker daemon unavailable"
-        )
+        # Model a definite authorization rejection from the restart proxy.
+        rejected_response = api.requests.Response()
+        rejected_response.status_code = 401
+        rejected_response.url = api.DOCKER_RESTART_PROXY_URL or "http://proxy/restart-postgres"
+        rejected_response._content = b'{"error":"Unauthorized"}'
         try:
-            # Simulate a definite non-zero Docker result, not an ambiguous timeout.
-            with patch.object(api, "check_postgres_availability", return_value=False), \
-                 patch.object(api.subprocess, "run", side_effect=docker_error) as docker_restart:
+            with patch.object(api, "DOCKER_RESTART_PROXY_URL", "http://proxy.test:2375/restart-postgres"), \
+                 patch.object(api, "DOCKER_RESTART_PROXY_TOKEN", "pytest-proxy-token"), \
+                 patch.object(api, "check_postgres_availability", return_value=False), \
+                 patch.object(api.requests, "post", return_value=rejected_response) as proxy_request:
                 with self.assertRaises(HTTPException) as raised:
-                    api.restart_postgres_remediation(payload)
+                    api.restart_postgres_remediation({
+                        "incident_id": incident_id,
+                        "approved_action": "restart_postgres_container",
+                    })
 
-            self.assertEqual(raised.exception.status_code, 500)
-            docker_restart.assert_called_once()
+            self.assertEqual(raised.exception.status_code, 502)
+            proxy_request.assert_called_once()
 
-            # The failed command must not be recorded as successfully executed.
+            # A definite proxy rejection must not be recorded as execution success.
             with api.get_db_connection() as db:
                 incident = db.execute("""
                     SELECT remediation_status, remediation_resume_error
@@ -743,17 +754,14 @@ class RemediationProposalTests(unittest.TestCase):
                 ).fetchall()]
 
             self.assertEqual(incident["remediation_status"], "Approved")
-            self.assertIn("Docker daemon unavailable", incident["remediation_resume_error"])
+            self.assertIn("401 Client Error", incident["remediation_resume_error"])
             self.assertIn("Remediation Failed", event_types)
             self.assertNotIn("Remediation Executed", event_types)
         finally:
-            # Remove timeline rows before the synthetic incident to respect the foreign key.
             with api.get_db_connection() as db:
                 db.execute("DELETE FROM incident_events WHERE incident_id=?", (incident_id,))
                 db.execute("DELETE FROM incidents WHERE incident_id=?", (incident_id,))
 
-
-    # Manual closure requires an approved manual-only proposal and a cleared live alert.
     def test_manual_recovery_resolution_requires_confirmation_and_cleared_alert(self):
         import json, uuid
         from fastapi import HTTPException
@@ -819,5 +827,12 @@ class RemediationProposalTests(unittest.TestCase):
                 db.execute("DELETE FROM incident_events WHERE incident_id=?", (incident_id,))
                 db.execute("DELETE FROM incidents WHERE incident_id=?", (incident_id,))
 
+    # Keep the CPU demonstration bounded but long enough for approval and verification.
+    def test_cpu_simulation_duration_is_bounded_at_ten_minutes(self):
+        import app as api
+
+        self.assertEqual(api.CPU_LOAD_MAX_DURATION_SECONDS, 600)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

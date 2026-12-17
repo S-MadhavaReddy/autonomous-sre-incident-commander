@@ -30,8 +30,8 @@ from langchain_groq import ChatGroq
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import Send
 
-# Load environment variables from .env.
-load_dotenv()
+# Load environment variables from the project directory without overriding container settings.
+load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
 
 # Read the configured Groq model.
 GROQ_MODEL = os.getenv(
@@ -79,8 +79,8 @@ PROMETHEUS_URL = os.getenv(
           "http://localhost:9090/api/v1/query"
 )
 
-# Locate app.log in the same directory as this file.
-LOG_FILE = Path(__file__).resolve().parent / "app.log"
+# Share the FastAPI log path so the investigation agent reads the API container log.
+LOG_FILE = Path(os.getenv("SRE_LOG_FILE") or (Path(__file__).resolve().parent / "app.log"))
 
 # Configure the timezone used by application log timestamps.
 LOG_TIMEZONE = ZoneInfo(
@@ -98,7 +98,8 @@ LOG_TIMESTAMP_PATTERN = re.compile(
 # Match explicit duration or latency fields in application log entries.
 LOG_DURATION_PATTERN = re.compile(
     r"\b(?:duration|latency|elapsed|response[_ -]?time)\s*[=:]\s*"
-    r"(\d+(?:\.\d+)?)\s*(ms|s)\b",
+    r"(\d+(?:\.\d+)?)\s*"
+    r"(milliseconds?|ms|seconds?|secs?|s|microseconds?|µs|μs|us)\b",
     flags=re.IGNORECASE,
 )
 
@@ -314,6 +315,7 @@ def collect_metrics(state: IncidentState):
         is_api_latency_alert = alert_name.lower() == "apihighlatency"
         is_cpu_alert = alert_name.lower() == "highcpuusage"
         metric_unit = None
+        metric_label_scope = None
 
         # Build the appropriate Prometheus query.
         if is_postgres_alert:
@@ -367,6 +369,8 @@ def collect_metrics(state: IncidentState):
             metric_function = "histogram_quantile(0.95, rate)"
             metric_range = "5m"
             metric_unit = "seconds"
+            # The histogram is grouped by endpoint only, not by HTTP status or method.
+            metric_label_scope = "endpoint_only"
 
         else:
             # Extract HTTP alert labels.
@@ -451,6 +455,7 @@ def collect_metrics(state: IncidentState):
         metadata = {
             "metric_name": metric_name,
             "metric_unit": metric_unit,
+            "metric_label_scope": metric_label_scope,
             "function": metric_function,
             "range": metric_range,
             "query": promql_query,
@@ -775,6 +780,7 @@ def metrics_investigator(state: IncidentState):
                     "collection_error": error,
                     "metric_name": metrics.get("metric_name"),
                     "metric_unit": metrics.get("metric_unit"),
+                    "metric_label_scope": metrics.get("metric_label_scope"),
                     "query": metrics.get("query"),
                     "evaluation_time": metrics.get("evaluation_time_local"),
                     "window_start": metrics.get("window_start_local"),
@@ -817,6 +823,10 @@ Rules:
 - increase() can return fractional estimates, not exact request counts.
 
 - The query preserves returned series labels; report only dimensions present in the evidence.
+
+- For APIHighLatency, the p95 histogram is grouped by endpoint only; it does not distinguish HTTP status codes or methods.
+
+- Never attribute an endpoint-wide p95 value to a specific HTTP 500/503 response or individual request.
 
 - Do not interpret empty results as zero.
 
@@ -1242,13 +1252,13 @@ def root_cause_analyst(state: IncidentState):
     # Handle incidents where neither investigator produced usable evidence.
     if not usable_metrics and not usable_logs:
         report_text = """
-## Incident Overview
+## Incident
 An alert was received, but the investigation could not obtain usable metrics or matching application logs.
 
 ## Impact
 The impact of the incident could not be determined from the available evidence.
 
-## Evidence
+## Key Findings
 Metric and log collection did not provide sufficient information to assess the failure.
 
 ## Root Cause
@@ -1257,7 +1267,7 @@ Root cause not established from available evidence.
 ## Confidence
 LOW — there is insufficient evidence to support a root cause.
 
-## Recommended Next Steps
+## Next Actions
 Verify Prometheus and application log collection, then investigate again when usable evidence is available.
 """
 
@@ -1300,6 +1310,10 @@ RULES:
 - Treat estimated metric values as estimates, not exact counts.
 - Preserve metric units exactly. The `http_request_duration_seconds_bucket` histogram
   and its `histogram_quantile` result are in seconds, not microseconds.
+- For APIHighLatency, the Prometheus p95 is endpoint-wide and is not grouped by HTTP status
+  or method. Never claim that this percentile is the latency of a specific HTTP 500/503 response.
+- The application log summary converts each explicit request duration to milliseconds. For example,
+  0.003 seconds is 3 milliseconds, not 3 seconds. Do not mix per-request log durations with endpoint p95.
 - Use simple, direct engineering language.
 - Do not include agent details, internal workflow, JSON, or tool descriptions.
 - Do not execute or recommend automatic remediation.
@@ -1358,6 +1372,10 @@ RULES:
 - Correct contradictions between metrics and logs.
 - Preserve metric units exactly; duration histogram values from
   `http_request_duration_seconds_bucket` are in seconds.
+- For APIHighLatency, endpoint p95 is not grouped by HTTP status or method; do not attribute it
+  to a specific HTTP 500/503 response. Application log durations are normalized to milliseconds.
+- For example, 0.003 seconds is 3 milliseconds, not 3 seconds. Do not conflate log durations
+  with endpoint-level p95 values.
 - Clearly distinguish confirmed causes from hypotheses.
 - If root cause is unknown, say so.
 - Keep the report under 120 words.
@@ -1623,7 +1641,11 @@ If the report is understandable, evidence-grounded, and uses the six headings,
 return accept. Only request revise for a concrete factual or structural problem.
 Preserve metric units: histogram_quantile over
 http_request_duration_seconds_bucket returns seconds. Reject a raw value
-relabeled as milliseconds or microseconds.
+relabeled as milliseconds or microseconds. For APIHighLatency, the p95 is
+endpoint-wide and is not grouped by HTTP status or method; do not attribute
+it to a specific HTTP 500/503 response. The log evidence summary converts
+explicit request durations to milliseconds (for example, 0.003 seconds is
+3 milliseconds), so do not conflate log durations with endpoint-level p95.
 
 Report:
 {report_text}
@@ -1965,8 +1987,15 @@ def build_metrics_evidence_summary(metrics_findings: dict) -> str:
         metrics_findings.get("status", "unknown"),
     )
     metric_unit = evidence.get("metric_unit")
+    metric_label_scope = evidence.get("metric_label_scope")
     # Include the exact query and its observation window when available.
     details = []
+    if metric_label_scope == "endpoint_only":
+        details.append(
+            "Scope: endpoint-level p95 across all HTTP statuses and methods. "
+            "This histogram is grouped by endpoint only; it cannot attribute "
+            "the percentile to a specific HTTP status or individual request."
+        )
     query = evidence.get("query")
     if query:
         details.append(f"Query: `{query}`")
@@ -2078,6 +2107,37 @@ def build_metrics_evidence_summary(metrics_findings: dict) -> str:
         details.append(str(description))
     return "\n\n".join(details)
 
+# Convert explicit log duration fields to milliseconds without guessing missing units.
+def extract_log_durations_ms(logs_findings: dict) -> list[float]:
+    # Read only the log entries retained by the investigation evidence.
+    evidence = logs_findings.get("evidence", {}) or {}
+    classified_entries = evidence.get("classified_entries", []) or []
+    duration_values_ms = []
+
+    # Convert every recognized duration to one consistent unit for comparison.
+    for entry in classified_entries:
+        log_line = str(entry.get("log", ""))
+        for match in LOG_DURATION_PATTERN.finditer(log_line):
+            try:
+                duration_value = float(match.group(1))
+                duration_unit = match.group(2).casefold()
+                if not math.isfinite(duration_value) or duration_value < 0:
+                    continue
+
+                if duration_unit in {"s", "sec", "secs", "second", "seconds"}:
+                    duration_ms = duration_value * 1000
+                elif duration_unit in {"us", "µs", "μs", "microsecond", "microseconds"}:
+                    duration_ms = duration_value / 1000
+                else:
+                    duration_ms = duration_value
+
+                duration_values_ms.append(duration_ms)
+            except (TypeError, ValueError):
+                continue
+
+    return duration_values_ms
+
+
 # Build a deterministic summary of matching logs, timestamps, and durations.
 def build_log_evidence_summary(logs_findings: dict) -> str:
     # Extract the log collection evidence.
@@ -2128,24 +2188,8 @@ def build_log_evidence_summary(logs_findings: dict) -> str:
         details.append(
             "Timestamp correlation: " + "; ".join(correlation_parts) + "."
         )
-    # Convert explicitly labelled seconds to milliseconds before reporting.
-    duration_values_ms = []
-    for entry in classified_entries:
-        log_line = str(entry.get("log", ""))
-        for match in LOG_DURATION_PATTERN.finditer(log_line):
-            try:
-                duration_value = float(match.group(1))
-                duration_unit = match.group(2).lower()
-                if not math.isfinite(duration_value):
-                    continue
-                duration_ms = (
-                    duration_value * 1000
-                    if duration_unit == "s"
-                    else duration_value
-                )
-                duration_values_ms.append(duration_ms)
-            except (TypeError, ValueError):
-                continue
+    # Normalize all recognized duration units before presenting log evidence.
+    duration_values_ms = extract_log_durations_ms(logs_findings)
     if duration_values_ms:
         # Show the measured values without changing their underlying meaning.
         formatted_durations = ", ".join(

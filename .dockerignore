@@ -1,0 +1,26 @@
+# Never send local credentials to the Docker build context.
+.env
+.env.*
+!.env.example
+
+# Keep runtime databases, logs and checkpoint state outside the image.
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+*.log.*
+
+# Exclude source-control, virtual environments and local caches.
+.git
+.venv
+venv
+env
+__pycache__
+.pytest_cache
+.coverage
+htmlcov
+
+# Tests are executed outside the runtime image.
+test_*.py

@@ -27,9 +27,9 @@ scrape_configs:
     # FastAPI exposes its metrics at this endpoint.
     metrics_path: /metrics/
 
-    # Address of our locally running application.
+    # Use the FastAPI service name on the shared Docker Compose network.
     static_configs:
-      - targets: ["host.docker.internal:8000"]
+      - targets: ["api:8000"]
 
     # Monitor Windows host CPU and system metrics.
   - job_name: "windows-exporter"
